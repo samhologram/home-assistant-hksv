@@ -19,6 +19,8 @@ from pytest_homeassistant.typing import ClientSessionGenerator, WebSocketGenerat
 from homeassistant.components import camera
 from homeassistant.components.camera import Camera, async_register_webrtc_provider
 from homeassistant.components.camera.const import (
+    DATA_CAMERA_PREFS,
+    DATA_COMPONENT,
     DOMAIN,
     PREF_ORIENTATION,
     PREF_PRELOAD_STREAM,
@@ -509,6 +511,99 @@ async def test_websocket_update_preload_prefs(
 
 
 @pytest.mark.usefixtures("mock_camera")
+async def test_websocket_update_shared_connection_prefs(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    """Test the shared connection preference defaults on and can be updated."""
+    await async_setup_component(hass, "homeassistant", {})
+    client = await hass_ws_client(hass)
+
+    await client.send_json_auto_id(
+        {"type": "camera/get_prefs", "entity_id": "camera.demo_camera"}
+    )
+    msg = await client.receive_json()
+    assert msg["result"]["shared_connection"] is True
+
+    await client.send_json_auto_id(
+        {
+            "type": "camera/update_prefs",
+            "entity_id": "camera.demo_camera",
+            "shared_connection": False,
+        }
+    )
+    msg = await client.receive_json()
+    assert msg["success"]
+    assert msg["result"]["shared_connection"] is False
+
+    await client.send_json_auto_id(
+        {
+            "type": "camera/update_prefs",
+            "entity_id": "camera.demo_camera",
+            "shared_connection": "invalid",
+        }
+    )
+    msg = await client.receive_json()
+    assert not msg["success"]
+
+
+@pytest.mark.usefixtures("mock_camera")
+@pytest.mark.parametrize(
+    ("prebuffer", "success"),
+    [
+        (0, True),
+        (12, True),
+        (30, True),
+        (-1, False),
+        (31, False),
+        ("5", False),
+        (True, False),
+    ],
+)
+async def test_websocket_update_prebuffer_prefs(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    prebuffer: int | str | bool,
+    success: bool,
+) -> None:
+    """Test the prebuffer preference defaults to 0 and accepts 0 to 30 seconds."""
+    await async_setup_component(hass, "homeassistant", {})
+    client = await hass_ws_client(hass)
+
+    await client.send_json_auto_id(
+        {"type": "camera/get_prefs", "entity_id": "camera.demo_camera"}
+    )
+    assert (await client.receive_json())["result"]["prebuffer"] == 0
+
+    await client.send_json_auto_id(
+        {
+            "type": "camera/update_prefs",
+            "entity_id": "camera.demo_camera",
+            "prebuffer": prebuffer,
+        }
+    )
+    msg = await client.receive_json()
+    assert msg["success"] is success
+    assert msg.get("result", {}).get("prebuffer", 0) == (prebuffer if success else 0)
+
+
+@pytest.mark.usefixtures("mock_camera", "mock_stream_source")
+async def test_update_prebuffer_prefs_applies_to_stream(
+    hass: HomeAssistant, mock_create_stream: Mock
+) -> None:
+    """Test a prebuffer change starts the stream and updates its prebuffer."""
+    await async_setup_component(hass, "homeassistant", {})
+    mock_stream = mock_create_stream
+    mock_stream.async_update_prebuffer = AsyncMock()
+
+    await camera.async_update_camera_prefs(hass, "camera.demo_camera", prebuffer=8)
+    mock_stream.async_update_prebuffer.assert_awaited_once()
+
+    mock_stream.async_update_prebuffer.reset_mock()
+    await camera.async_update_camera_prefs(hass, "camera.demo_camera", prebuffer=0)
+    mock_stream.async_update_prebuffer.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("mock_camera")
 async def test_websocket_update_orientation_prefs(
     hass: HomeAssistant,
     hass_ws_client: WebSocketGenerator,
@@ -603,6 +698,8 @@ async def test_prefs_follow_entity_id_change(
     assert msg["result"] == {
         PREF_PRELOAD_STREAM: True,
         PREF_ORIENTATION: camera.Orientation.ROTATE_180,
+        "shared_connection": True,
+        "prebuffer": 0,
     }
     assert hass_storage[DOMAIN]["data"] == {new_entity_id: {PREF_PRELOAD_STREAM: True}}
 
@@ -1492,3 +1589,45 @@ async def test_camera_prefs_update_provider_callback_error(
     assert msg["success"]
     assert msg["result"][PREF_PRELOAD_STREAM] is True
     mock_prefs_update.assert_called_once_with(camera_obj)
+
+
+@pytest.mark.usefixtures("mock_camera", "mock_stream_source")
+async def test_created_stream_gets_the_prebuffer(
+    hass: HomeAssistant, mock_create_stream: Mock
+) -> None:
+    """A stream created later, e.g. after a reload, gets the camera prebuffer."""
+    await async_setup_component(hass, "homeassistant", {})
+    mock_create_stream.async_update_prebuffer = AsyncMock()
+    await hass.data[DATA_CAMERA_PREFS].async_update("camera.demo_camera", prebuffer=5)
+
+    cam = hass.data[DATA_COMPONENT].get_entity("camera.demo_camera")
+    assert await cam.async_create_stream() is mock_create_stream
+    mock_create_stream.async_update_prebuffer.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("mock_camera", "mock_stream_source")
+async def test_prebuffer_failure_after_saving_is_not_an_update_failure(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    mock_create_stream: Mock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The stored prebuffer is reported as saved when applying it fails."""
+    await async_setup_component(hass, "homeassistant", {})
+    mock_create_stream.async_update_prebuffer = AsyncMock(
+        side_effect=HomeAssistantError("boom")
+    )
+    client = await hass_ws_client(hass)
+
+    await client.send_json_auto_id(
+        {
+            "type": "camera/update_prefs",
+            "entity_id": "camera.demo_camera",
+            "prebuffer": 7,
+        }
+    )
+    msg = await client.receive_json()
+
+    assert msg["success"]
+    assert msg["result"]["prebuffer"] == 7
+    assert "Unable to apply the prebuffer of camera.demo_camera" in caplog.text

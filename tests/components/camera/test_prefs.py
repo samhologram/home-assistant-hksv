@@ -1,6 +1,7 @@
 """Test camera helper functions."""
 
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from pytest_homeassistant.common import async_fire_time_changed
@@ -15,10 +16,12 @@ from homeassistant.components.camera.prefs import (
     DynamicStreamSettings,
     get_dynamic_camera_stream_settings,
 )
+from homeassistant.components.camera.prefs_update import async_set_prebuffers
 from homeassistant.components.stream import Orientation
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.storage import Store
 
 
 async def test_get_dynamic_camera_stream_settings_missing_prefs(
@@ -214,3 +217,21 @@ async def test_get_dynamic_camera_stream_settings_stored_orientation(
 
     settings = await get_dynamic_camera_stream_settings(hass, entry.entity_id)
     assert settings.orientation is orientation
+
+
+async def test_set_prebuffers_reapplies_through_prefs_loaded_during_save(
+    hass: HomeAssistant,
+) -> None:
+    """Prefs that load while the fallback store saves cannot lose the value."""
+    prefs = CameraPreferences(hass)
+    await prefs.async_load()
+    real_save = Store.async_save
+
+    async def save_then_load_prefs(self: Store, data: Any) -> None:
+        await real_save(self, data)
+        hass.data[DATA_CAMERA_PREFS] = prefs
+
+    with patch.object(Store, "async_save", save_then_load_prefs):
+        await async_set_prebuffers(hass, {"camera.test": 30})
+
+    assert (await prefs.get_dynamic_stream_settings("camera.test")).prebuffer == 30

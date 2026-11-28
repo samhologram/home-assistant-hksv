@@ -11,6 +11,7 @@ ATTR_STREAMS = "streams"
 
 HLS_PROVIDER = "hls"
 RECORDER_PROVIDER = "recorder"
+PREBUFFER_PROVIDER = "prebuffer"
 
 OUTPUT_FORMATS = [HLS_PROVIDER]
 

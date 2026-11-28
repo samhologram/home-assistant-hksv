@@ -61,6 +61,7 @@ from .const import (
     TYPE_THERMOSTAT,
     VIDEO_CODEC_COPY,
 )
+from .hksv_config_flow import CONF_CAMERA_SECURE_VIDEO, HKSVOptionsFlowMixin
 from .models import HomeKitEntryData
 from .util import async_find_next_available_port, state_needs_accessory_mode
 
@@ -230,6 +231,7 @@ class HomeKitConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for HomeKit."""
 
     VERSION = 1
+    MINOR_VERSION = 2
 
     def __init__(self) -> None:
         """Initialize config flow."""
@@ -396,13 +398,14 @@ class HomeKitConfigFlow(ConfigFlow, domain=DOMAIN):
         return OptionsFlowHandler()
 
 
-class OptionsFlowHandler(OptionsFlow):
+class OptionsFlowHandler(HKSVOptionsFlowMixin, OptionsFlow):
     """Handle a option flow for homekit."""
 
     def __init__(self) -> None:
         """Initialize options flow."""
         self.hk_options: dict[str, Any] = {}
         self.included_cameras: list[str] = []
+        self._hksv_pending: list[str] = []
         self.included_climates: list[str] = []
         # Maps the displayed climate field label back to its entity id.
         self._climate_choices: dict[str, str] = {}
@@ -551,6 +554,9 @@ class OptionsFlowHandler(OptionsFlow):
 
         hk_options = self.hk_options
         all_entity_config: dict[str, dict[str, Any]]
+        errors = self._hksv_camera_errors(user_input)
+        if errors:
+            user_input = None
 
         if user_input is not None:
             all_entity_config = hk_options[CONF_ENTITY_CONFIG]
@@ -567,10 +573,12 @@ class OptionsFlowHandler(OptionsFlow):
                 elif CONF_SUPPORT_AUDIO in entity_config:
                     del entity_config[CONF_SUPPORT_AUDIO]
 
+                self._hksv_store_camera(entity_id, entity_config, user_input)
                 if not entity_config:
                     all_entity_config.pop(entity_id)
 
-            return await self.async_step_climate()
+            self._hksv_pending = list(user_input.get(CONF_CAMERA_SECURE_VIDEO, []))
+            return await self.async_step_secure_video()
 
         cameras_with_audio = []
         cameras_with_copy = []
@@ -592,6 +600,7 @@ class OptionsFlowHandler(OptionsFlow):
                         include_entities=(self.included_cameras),
                     )
                 ),
+                **self._hksv_camera_field(all_entity_config),
                 probatio.Optional(
                     CONF_CAMERA_AUDIO, default=cameras_with_audio
                 ): selector.EntitySelector(
@@ -602,7 +611,9 @@ class OptionsFlowHandler(OptionsFlow):
                 ),
             }
         )
-        return self.async_show_form(step_id="cameras", data_schema=data_schema)
+        return self.async_show_form(
+            step_id="cameras", data_schema=data_schema, errors=errors
+        )
 
     async def async_step_accessory(
         self, user_input: dict[str, Any] | None = None

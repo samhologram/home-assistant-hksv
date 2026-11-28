@@ -4,6 +4,7 @@ from enum import IntFlag, StrEnum
 from typing import TYPE_CHECKING, Final
 
 from homeassistant.util.hass_dict import HassKey
+from homeassistant.util.signal_type import SignalType
 
 if TYPE_CHECKING:
     from homeassistant.helpers.entity_component import EntityComponent
@@ -23,6 +24,11 @@ DATA_CAMERA_PREFS: HassKey[CameraPreferences] = HassKey("camera_prefs")
 
 PREF_PRELOAD_STREAM: Final = "preload_stream"
 PREF_ORIENTATION: Final = "orientation"
+PREF_SHARED_CONNECTION: Final = "shared_connection"
+PREF_PREBUFFER: Final = "prebuffer"
+MAX_PREBUFFER: Final = 30  # seconds
+
+SIGNAL_PREFS_UPDATED: SignalType[str, set[str]] = SignalType("camera_prefs_updated")
 
 SERVICE_RECORD: Final = "record"
 SERVICE_ENABLE_MOTION: Final = "enable_motion_detection"

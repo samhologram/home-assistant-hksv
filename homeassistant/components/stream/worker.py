@@ -43,6 +43,12 @@ from .core import (
 from .diagnostics import Diagnostics
 from .exceptions import StreamEndedError, StreamWorkerError
 from .fmp4utils import read_init
+from .hksv_worker import (
+    AacTranscoder,
+    VideoDtsAdjuster,
+    should_transcode_audio,
+    worker_pyav_options,
+)
 from .hls import HlsStreamOutput
 
 _LOGGER = logging.getLogger(__name__)
@@ -139,12 +145,14 @@ class StreamMuxer:
         audio_bsf: str | None,
         stream_state: StreamState,
         stream_settings: StreamSettings,
+        transcode_audio: bool = False,
     ) -> None:
         """Initialize StreamMuxer."""
         self._hass = hass
         self._input_video_stream = video_stream
         self._input_audio_stream = audio_stream
         self._audio_bsf = audio_bsf
+        self._aac = AacTranscoder() if transcode_audio else None
         self._audio_bsf_context: av.BitStreamFilterContext | None = None
         self._part_has_keyframe = False
         self._stream_settings = stream_settings
@@ -255,14 +263,17 @@ class StreamMuxer:
         # Check if audio is requested
         output_astream = None
         if input_astream:
-            if self._audio_bsf:
+            if self._aac:
+                output_astream = self._aac.add_stream(container)
+            elif self._audio_bsf:
                 self._audio_bsf_context = av.BitStreamFilterContext(
                     self._audio_bsf, input_astream
                 )
-            output_astream = cast(
-                av.audio.AudioStream,
-                self._add_stream_from_template(container, input_astream),
-            )
+            if not self._aac:
+                output_astream = cast(
+                    av.audio.AudioStream,
+                    self._add_stream_from_template(container, input_astream),
+                )
         return container, output_vstream, output_astream
 
     def reset(self, video_dts: int) -> None:
@@ -306,6 +317,9 @@ class StreamMuxer:
 
         elif packet.stream == self._input_audio_stream:
             assert self._output_audio_stream
+            if self._aac:
+                self._aac.mux(packet, self._output_audio_stream, self._av_output)
+                return
             if self._audio_bsf_context:
                 for audio_packet in self._audio_bsf_context.filter(packet):
                     audio_packet.stream = self._output_audio_stream
@@ -372,6 +386,8 @@ class StreamMuxer:
         if last_part:
             # Closing the av_output will write the remaining buffered data to the
             # memory_file as a new moof/mdat.
+            if self._aac and self._output_audio_stream:
+                self._aac.flush(self._output_audio_stream, self._av_output)
             self._av_output.close()
             # With delay_moov, this may be the first time the file pointer has
             # moved, so the segment may not yet have been created
@@ -522,6 +538,7 @@ class TimestampValidator:
         self._last_dts: dict[av.stream.Stream, int | float] = defaultdict(
             lambda: NEGATIVE_INF
         )
+        self._video_dts = VideoDtsAdjuster()
         # Number of consecutive missing decompression timestamps
         self._missing_dts = 0
         # For the bounds, just use the larger of the two values. If the error
@@ -550,9 +567,10 @@ class TimestampValidator:
                 f"Timestamp discontinuity detected: last dts = {prev_dts}, dts ="
                 f" {packet.dts}"
             )
-        if packet.dts <= prev_dts:
+        source_dts = packet.dts
+        if not self._video_dts.accept(packet, prev_dts, self._max_dts_gap):
             return False
-        self._last_dts[packet.stream] = packet.dts
+        self._last_dts[packet.stream] = source_dts
         return True
 
 
@@ -636,6 +654,7 @@ def stream_worker(
 ) -> None:
     """Handle consuming streams."""
 
+    pyav_options = worker_pyav_options(pyav_options, stream_state.outputs)
     if av.library_versions["libavformat"][0] >= 59 and "stimeout" in pyav_options:
         # the stimeout option was renamed to timeout as of ffmpeg 5.0
         pyav_options["timeout"] = pyav_options["stimeout"]
@@ -650,10 +669,11 @@ def stream_worker(
         audio_stream = container.streams.audio[0]
     except KeyError, IndexError:
         audio_stream = None
-    if audio_stream and audio_stream.name not in AUDIO_CODECS:
+    transcode_audio = should_transcode_audio(audio_stream, stream_state.outputs)
+    if audio_stream and audio_stream.name not in AUDIO_CODECS and not transcode_audio:
         audio_stream = None
     # Some audio streams do not have a profile and throw errors when remuxing
-    if audio_stream and audio_stream.profile is None:
+    if audio_stream and audio_stream.profile is None and not transcode_audio:
         audio_stream = None
     # Disable ll-hls for hls inputs
     if container.format.name == "hls":
@@ -728,6 +748,7 @@ def stream_worker(
         audio_bsf,
         stream_state,
         stream_settings,
+        transcode_audio=transcode_audio,
     )
     muxer.reset(start_dts)
 

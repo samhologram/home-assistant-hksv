@@ -1,12 +1,9 @@
 """Class to hold all camera accessories."""
 
-import asyncio
 from datetime import datetime, timedelta
 import logging
 from typing import TYPE_CHECKING, Any, override
 
-from haffmpeg.core import FFMPEG_STDERR, HAFFmpeg
-from homekit_audio_proxy import AudioProxy
 from pyhap.camera import (
     VIDEO_CODEC_PARAM_LEVEL_TYPES,
     VIDEO_CODEC_PARAM_PROFILE_ID_TYPES,
@@ -27,16 +24,10 @@ from homeassistant.core import (
     State,
     callback,
 )
-from homeassistant.helpers.event import (
-    async_call_later,
-    async_track_state_change_event,
-    async_track_time_interval,
-)
-from homeassistant.util.async_ import create_eager_task
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 
 from .accessories import TYPES, HomeDriver
 from .const import (
-    CHAR_MOTION_DETECTED,
     CONF_AUDIO_CODEC,
     CONF_AUDIO_MAP,
     CONF_AUDIO_PACKET_SIZE,
@@ -64,9 +55,9 @@ from .const import (
     DEFAULT_VIDEO_MAP,
     DEFAULT_VIDEO_PACKET_SIZE,
     DEFAULT_VIDEO_PROFILE_NAMES,
-    SERV_MOTION_SENSOR,
 )
 from .doorbell import HomeDoorbellAccessory
+from .hksv_camera import HKSVCameraMixin
 from .util import pid_is_alive, state_changed_event_is_same_state
 
 _LOGGER = logging.getLogger(__name__)
@@ -147,7 +138,7 @@ CONFIG_DEFAULTS = {
 @TYPES.register("Camera")
 # False-positive on pylint, not a CameraEntity
 # pylint: disable-next=home-assistant-enforce-class-module
-class Camera(HomeDoorbellAccessory, PyhapCamera):  # type: ignore[misc]
+class Camera(HKSVCameraMixin, HomeDoorbellAccessory, PyhapCamera):  # type: ignore[misc]
     """Generate a Camera accessory."""
 
     def __init__(
@@ -227,14 +218,7 @@ class Camera(HomeDoorbellAccessory, PyhapCamera):  # type: ignore[misc]
             CONF_LINKED_MOTION_SENSOR
         )
         self.motion_is_event = False
-        if linked_motion_sensor := self.linked_motion_sensor:
-            self.motion_is_event = linked_motion_sensor.startswith("event.")
-            if state := self.hass.states.get(linked_motion_sensor):
-                serv_motion = self.add_preload_service(SERV_MOTION_SENSOR)
-                self._char_motion_detected = serv_motion.configure_char(
-                    CHAR_MOTION_DETECTED, value=False
-                )
-                self._async_update_motion_state(None, state)
+        self._hksv_init(max_width, max_height, max_fps)
 
     @pyhap_callback  # type: ignore[untyped-decorator]
     @callback
@@ -255,6 +239,7 @@ class Camera(HomeDoorbellAccessory, PyhapCamera):  # type: ignore[misc]
                 )
             )
 
+        self._hksv_run()
         super().run()
 
     @callback
@@ -287,15 +272,19 @@ class Camera(HomeDoorbellAccessory, PyhapCamera):  # type: ignore[misc]
                 self.entity_id,
                 self.linked_motion_sensor,
             )
+            self._hksv_motion_event()
             char.set_value(True)
             if self._cancel_motion_reset:
                 self._cancel_motion_reset()
             self._cancel_motion_reset = async_call_later(
-                self.hass, MOTION_EVENT_RESET_SECONDS, self._async_reset_motion
+                self.hass,
+                self._hksv_motion_reset_seconds(MOTION_EVENT_RESET_SECONDS),
+                self._async_reset_motion,
             )
             return
 
         detected = state == STATE_ON
+        self._hksv_motion(detected)
         if char.value == detected:
             return
 
@@ -336,149 +325,14 @@ class Camera(HomeDoorbellAccessory, PyhapCamera):  # type: ignore[misc]
             )
         return stream_source
 
-    async def start_stream(
-        self, session_info: dict[str, Any], stream_config: dict[str, Any]
-    ) -> bool:
-        """Start a new stream with the given configuration."""
-        _LOGGER.debug(
-            "[%s] Starting stream with the following parameters: %s",
-            session_info["id"],
-            stream_config,
-        )
-        if not (input_source := await self._async_get_stream_source()):
-            _LOGGER.error("Camera has no stream source")
-            return False
-        if "-i " not in input_source:
-            input_source = "-i " + input_source
-        video_profile = ""
-        if self.config[CONF_VIDEO_CODEC] != "copy":
-            video_profile = (
-                "-profile:v "
-                + self.config[CONF_VIDEO_PROFILE_NAMES][
-                    int.from_bytes(stream_config["v_profile_id"], byteorder="big")
-                ]
-                + " "
-            )
-        audio_application = ""
-        audio_frame_duration = ""
-        if self.config[CONF_AUDIO_CODEC] == "libopus":
-            audio_application = "-application lowdelay "
-            audio_frame_duration = (
-                f"-frame_duration {stream_config.get('a_packet_time', 20)} "
-            )
-        # Start audio proxy to convert Opus RTP timestamps from 48kHz
-        # (FFmpeg's hardcoded Opus RTP clock rate per RFC 7587) to the
-        # sample rate negotiated by HomeKit (typically 16kHz).
-        # a_sample_rate is in kHz (e.g. 16 for 16000 Hz) from pyhap TLV.
-        audio_proxy: AudioProxy | None = None
-        if self.config[CONF_SUPPORT_AUDIO]:
-            audio_proxy = AudioProxy(
-                dest_addr=stream_config["address"],
-                dest_port=stream_config["a_port"],
-                srtp_key_b64=stream_config["a_srtp_key"],
-                target_clock_rate=stream_config["a_sample_rate"] * 1000,
-            )
-            await audio_proxy.async_start()
-            if not audio_proxy.local_port:
-                _LOGGER.error(
-                    "[%s] Audio proxy failed to start",
-                    self.display_name,
-                )
-                await audio_proxy.async_stop()
-                audio_proxy = None
-
-        output_vars = stream_config.copy()
-        output_vars.update(
-            {
-                "v_profile": video_profile,
-                "v_bufsize": stream_config["v_max_bitrate"] * 4,
-                "v_map": self.config[CONF_VIDEO_MAP],
-                "v_pkt_size": self.config[CONF_VIDEO_PACKET_SIZE],
-                "v_codec": self.config[CONF_VIDEO_CODEC],
-                "a_bufsize": stream_config["a_max_bitrate"] * 4,
-                "a_map": self.config[CONF_AUDIO_MAP],
-                "a_pkt_size": self.config[CONF_AUDIO_PACKET_SIZE],
-                "a_encoder": self.config[CONF_AUDIO_CODEC],
-                "a_application": audio_application,
-                "a_frame_duration": audio_frame_duration,
-                "a_proxy_port": audio_proxy.local_port if audio_proxy else 0,
-            }
-        )
-        output = VIDEO_OUTPUT.format(**output_vars)
-        if self.config[CONF_SUPPORT_AUDIO]:
-            output = output + " " + AUDIO_OUTPUT.format(**output_vars)
-        _LOGGER.debug("FFmpeg output settings: %s", output)
-        stream = HAFFmpeg(self._ffmpeg.binary)
-        opened = await stream.open(
-            cmd=[],
-            input_source=input_source,
-            output=output,
-            extra_cmd="-hide_banner -nostats",
-            stderr_pipe=True,
-            stdout_pipe=False,
-        )
-        if not opened:
-            _LOGGER.error("Failed to open ffmpeg stream")
-            if audio_proxy:
-                await audio_proxy.async_stop()
-            return False
-
-        _LOGGER.debug(
-            "[%s] Started stream process - PID %d",
-            session_info["id"],
-            stream.process.pid,
-        )
-
-        session_info["stream"] = stream
-        session_info[FFMPEG_PID] = stream.process.pid
-        session_info[AUDIO_PROXY] = audio_proxy
-
-        stderr_reader = await stream.get_reader(source=FFMPEG_STDERR)
-
-        async def watch_session(_: Any) -> None:
-            await self._async_ffmpeg_watch(session_info["id"])
-
-        session_info[FFMPEG_LOGGER] = create_eager_task(
-            self._async_log_stderr_stream(stderr_reader)
-        )
-        session_info[FFMPEG_WATCHER] = async_track_time_interval(
-            self.hass,
-            watch_session,
-            FFMPEG_WATCH_INTERVAL,
-        )
-
-        return await self._async_ffmpeg_watch(session_info["id"])
-
-    async def _async_log_stderr_stream(
-        self, stderr_reader: asyncio.StreamReader
-    ) -> None:
-        """Log output from ffmpeg."""
-        _LOGGER.debug("%s: ffmpeg: started", self.display_name)
-        while True:
-            line = await stderr_reader.readline()
-            if line == b"":
-                return
-
-            _LOGGER.debug("%s: ffmpeg: %s", self.display_name, line.rstrip())
-
-    async def _async_ffmpeg_watch(self, session_id: str) -> bool:
-        """Check to make sure ffmpeg is still running and cleanup if not."""
-        ffmpeg_pid = self.sessions[session_id][FFMPEG_PID]
-        if pid_is_alive(ffmpeg_pid):
-            return True
-
-        _LOGGER.warning("Streaming process ended unexpectedly - PID %d", ffmpeg_pid)
-        self._async_stop_ffmpeg_watch(session_id)
-        self.set_streaming_available(self.sessions[session_id]["stream_idx"])
-        return False
-
     @callback
     def _async_stop_ffmpeg_watch(self, session_id: str) -> None:
         """Cleanup a streaming session after stopping."""
         if FFMPEG_WATCHER not in self.sessions[session_id]:
             return
         self.sessions[session_id].pop(FFMPEG_WATCHER)()
-        self.sessions[session_id].pop(FFMPEG_LOGGER).cancel()
+        if logger := self.sessions[session_id].pop(FFMPEG_LOGGER, None):
+            logger.cancel()
 
     @callback
     @override
@@ -487,15 +341,20 @@ class Camera(HomeDoorbellAccessory, PyhapCamera):  # type: ignore[misc]
         if self._cancel_motion_reset:
             self._cancel_motion_reset()
             self._cancel_motion_reset = None
+        if self._hksv_begin_stop():
+            return
         for session_info in self.sessions.values():
-            self.hass.async_create_background_task(
-                self.stop_stream(session_info), "homekit.camera-stop-stream"
+            self._hksv_track_stop(
+                self.hass.async_create_background_task(
+                    self.stop_stream(session_info), "homekit.camera-stop-stream"
+                )
             )
         super().async_stop()
 
     async def stop_stream(self, session_info: dict[str, Any]) -> None:
         """Stop the stream for the given ``session_id``."""
         session_id = session_info["id"]
+        shared_input = await self._hksv_release_live(session_info)
         if proxy := session_info.pop(AUDIO_PROXY, None):
             await proxy.async_stop()
 
@@ -507,6 +366,10 @@ class Camera(HomeDoorbellAccessory, PyhapCamera):  # type: ignore[misc]
 
         if not pid_is_alive(stream.process.pid):
             _LOGGER.warning("[%s] Stream already stopped", session_id)
+            return
+
+        if shared_input:
+            await self._hksv_wait_live_exit(stream.process)
             return
 
         for shutdown_method in ("close", "kill"):
@@ -528,6 +391,8 @@ class Camera(HomeDoorbellAccessory, PyhapCamera):  # type: ignore[misc]
 
     async def async_get_snapshot(self, image_size: dict[str, int]) -> bytes:
         """Return a jpeg of a snapshot from the camera."""
+        if self._hksv is not None:
+            return await self._hksv_snapshot(image_size)
         image = await camera.async_get_image(
             self.hass,
             self.entity_id,

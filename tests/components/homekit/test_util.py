@@ -557,3 +557,14 @@ async def test_lock_state_needs_accessory_mode(hass: HomeAssistant) -> None:
     """Test that locks are setup as accessories."""
     hass.states.async_set("lock.mine", "locked")
     assert state_needs_accessory_mode(hass.states.get("lock.mine")) is True
+
+
+@pytest.mark.parametrize("prebuffer", [4, 8])
+def test_removed_secure_video_prebuffer_is_ignored(
+    prebuffer: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The removed prebuffer key still validates, is dropped and is reported."""
+    config = vec({"camera.test": {"secure_video_prebuffer": prebuffer}})["camera.test"]
+
+    assert "secure_video_prebuffer" not in config
+    assert "The 'secure_video_prebuffer' option has been removed" in caplog.text

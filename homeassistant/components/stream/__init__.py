@@ -58,6 +58,7 @@ from .const import (
     OUTPUT_FORMATS,
     OUTPUT_IDLE_TIMEOUT,
     OUTPUT_STARTUP_TIMEOUT,
+    PREBUFFER_PROVIDER,
     RECORDER_PROVIDER,
     RTSP_TRANSPORTS,
     SEGMENT_DURATION_ADJUSTER,
@@ -78,6 +79,7 @@ from .core import (
 from .diagnostics import Diagnostics
 from .exceptions import StreamOpenClientError, StreamWorkerError
 from .hls import HlsStreamOutput, async_setup_hls
+from .prebuffer import PrebufferOutput, async_prepend_prebuffer
 
 if TYPE_CHECKING:
     from homeassistant.components.camera import DynamicStreamSettings
@@ -307,6 +309,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         """Stop all stream workers."""
         for stream in hass.data[DOMAIN][ATTR_STREAMS]:
             stream.dynamic_stream_settings.preload_stream = False
+            stream.dynamic_stream_settings.prebuffer = 0
         if awaitables := [
             create_eager_task(stream.stop())
             for stream in hass.data[DOMAIN][ATTR_STREAMS]
@@ -366,6 +369,11 @@ class Stream:
         endpoint_fmt: str = self.hass.data[DOMAIN][ATTR_ENDPOINTS][fmt]
         return endpoint_fmt.format(self.access_token)
 
+    @property
+    def is_running(self) -> bool:
+        """Return whether the source worker thread is running."""
+        return self._thread is not None and self._thread.is_alive()
+
     def outputs(self) -> Mapping[str, StreamOutput]:
         """Return a copy of the stream outputs."""
         # A copy is returned so the caller can iterate through the outputs
@@ -383,7 +391,7 @@ class Stream:
 
             async def idle_callback() -> None:
                 if (
-                    not self.dynamic_stream_settings.preload_stream
+                    not self.dynamic_stream_settings.keep_alive
                     or fmt == RECORDER_PROVIDER
                 ) and fmt in self._outputs:
                     await self.remove_provider(self._outputs[fmt])
@@ -398,6 +406,17 @@ class Stream:
             self._outputs[fmt] = provider
 
         return provider
+
+    async def async_update_prebuffer(self) -> None:
+        """Add or remove the prebuffer to match the camera preference."""
+        if self.dynamic_stream_settings.prebuffer > 0:
+            prebuffer = self.add_provider(PREBUFFER_PROVIDER)
+            if TYPE_CHECKING:
+                assert isinstance(prebuffer, PrebufferOutput)
+            prebuffer.label = self._stream_label
+            await self.start()
+        elif output := self._outputs.get(PREBUFFER_PROVIDER):
+            await self.remove_provider(output)
 
     async def remove_provider(self, provider: StreamOutput) -> None:
         """Remove provider output stream."""
@@ -480,7 +499,7 @@ class Stream:
             start_time = time.time()
             self._set_state(True)
             self._diagnostics.set_value(
-                "keepalive", self.dynamic_stream_settings.preload_stream
+                "keepalive", self.dynamic_stream_settings.keep_alive
             )
             self._diagnostics.set_value(
                 "orientation", self.dynamic_stream_settings.orientation
@@ -546,7 +565,7 @@ class Stream:
         self._outputs = {}
         self.access_token = None
 
-        if not self.dynamic_stream_settings.preload_stream:
+        if not self.dynamic_stream_settings.keep_alive:
             await self._stop()
 
     async def _stop(self) -> None:
@@ -599,8 +618,11 @@ class Stream:
         self._logger.debug("Started a stream recording of %s seconds", duration)
 
         # Take advantage of lookback
+        prebuffered = await async_prepend_prebuffer(self.outputs(), recorder, lookback)
+
+        # Take advantage of lookback
         hls: HlsStreamOutput = cast(HlsStreamOutput, self.outputs().get(HLS_PROVIDER))
-        if hls:
+        if hls and not prebuffered:
             num_segments = min(int(lookback / hls.target_duration) + 1, MAX_SEGMENTS)
             # Wait for latest segment, then add the lookback
             await hls.recv()
@@ -613,20 +635,26 @@ class Stream:
         width: int | None = None,
         height: int | None = None,
         wait_for_next_keyframe: bool = False,
+        *,
+        use_existing_stream: bool = False,
+        require_fresh: bool = False,
     ) -> bytes | None:
         """Fetch an image from the Stream and return it as a jpeg in bytes.
 
         Calls async_get_image from KeyFrameConverter. async_get_image should only be
         called directly from the main loop and not from an executor thread as it uses
-        hass.add_executor_job underneath the hood.
+        hass.add_executor_job underneath the hood. When use_existing_stream is true,
+        the caller owns an active stream provider and manages its lifetime.
         """
 
-        self.add_provider(HLS_PROVIDER)
-        await self.start()
+        if not use_existing_stream:
+            self.add_provider(HLS_PROVIDER)
+            await self.start()
         return await self._keyframe_converter.async_get_image(
             width=width,
             height=height,
             wait_for_next_keyframe=wait_for_next_keyframe,
+            require_fresh=require_fresh,
         )
 
     def get_diagnostics(self) -> dict[str, Any]:

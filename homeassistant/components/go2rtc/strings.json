@@ -1,4 +1,22 @@
 {
+  "entity": {
+    "number": {
+      "prebuffer": {
+        "name": "Prebuffer"
+      },
+      "prebuffer_camera": {
+        "name": "{camera} prebuffer"
+      }
+    },
+    "switch": {
+      "shared_connection": {
+        "name": "Shared connection"
+      },
+      "shared_connection_camera": {
+        "name": "{camera} shared connection"
+      }
+    }
+  },
   "exceptions": {
     "cannot_connect": {
       "message": "Could not connect to go2rtc instance on {url}"

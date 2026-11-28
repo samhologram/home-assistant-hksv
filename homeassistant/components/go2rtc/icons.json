@@ -1,0 +1,26 @@
+{
+  "entity": {
+    "number": {
+      "prebuffer": {
+        "default": "mdi:history"
+      },
+      "prebuffer_camera": {
+        "default": "mdi:history"
+      }
+    },
+    "switch": {
+      "shared_connection": {
+        "default": "mdi:link-variant",
+        "state": {
+          "off": "mdi:link-variant-off"
+        }
+      },
+      "shared_connection_camera": {
+        "default": "mdi:link-variant",
+        "state": {
+          "off": "mdi:link-variant-off"
+        }
+      }
+    }
+  }
+}

@@ -8,10 +8,19 @@ from homeassistant.components.stream import Orientation
 from homeassistant.core import Event, HomeAssistant, callback, split_entity_id
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import UNDEFINED, UndefinedType
 
-from .const import DATA_CAMERA_PREFS, DOMAIN, PREF_ORIENTATION, PREF_PRELOAD_STREAM
+from .const import (
+    DATA_CAMERA_PREFS,
+    DOMAIN,
+    PREF_ORIENTATION,
+    PREF_PREBUFFER,
+    PREF_PRELOAD_STREAM,
+    PREF_SHARED_CONNECTION,
+    SIGNAL_PREFS_UPDATED,
+)
 
 STORAGE_KEY: Final = DOMAIN
 STORAGE_VERSION: Final = 1
@@ -23,19 +32,26 @@ class DynamicStreamSettings:
 
     preload_stream: bool = False
     orientation: Orientation = Orientation.NO_TRANSFORM
+    shared_connection: bool = True
+    prebuffer: int = 0
+
+    @property
+    def keep_alive(self) -> bool:
+        """Return if the stream is kept running without viewers."""
+        return self.preload_stream or self.prebuffer > 0
 
 
 class CameraPreferences:
     """Handle camera preferences."""
 
-    _preload_prefs: dict[str, dict[str, bool | Orientation]]
+    _preload_prefs: dict[str, dict[str, bool | int | Orientation]]
 
     def __init__(self, hass: HomeAssistant) -> None:
         """Initialize camera prefs."""
         self._hass = hass
         # The orientation prefs are stored in in the entity registry options
-        # The preload_stream prefs are stored in this Store
-        self._store = Store[dict[str, dict[str, bool | Orientation]]](
+        # The preload_stream, shared_connection and prebuffer prefs are stored in this Store
+        self._store = Store[dict[str, dict[str, bool | int | Orientation]]](
             hass, STORAGE_VERSION, STORAGE_KEY
         )
         self._dynamic_stream_settings_by_entity_id: dict[
@@ -98,11 +114,13 @@ class CameraPreferences:
         *,
         preload_stream: bool | UndefinedType = UNDEFINED,
         orientation: Orientation | UndefinedType = UNDEFINED,
-    ) -> dict[str, bool | Orientation]:
+        shared_connection: bool | UndefinedType = UNDEFINED,
+        prebuffer: int | UndefinedType = UNDEFINED,
+    ) -> dict[str, bool | int | Orientation]:
         """Update camera preferences.
 
         Also update the DynamicStreamSettings if they exist.
-        preload_stream is stored in a Store
+        preload_stream, shared_connection and prebuffer are stored in a Store
         orientation is stored in the Entity Registry
 
         Returns a dict with the preferences on success.
@@ -111,10 +129,20 @@ class CameraPreferences:
         dynamic_stream_settings = self._dynamic_stream_settings_by_entity_id.get(
             entity_id
         )
-        if preload_stream is not UNDEFINED:
-            if dynamic_stream_settings:
-                dynamic_stream_settings.preload_stream = preload_stream
-            self._preload_prefs[entity_id] = {PREF_PRELOAD_STREAM: preload_stream}
+        stored: dict[str, bool | int] = {
+            key: value
+            for key, value in (
+                (PREF_PRELOAD_STREAM, preload_stream),
+                (PREF_SHARED_CONNECTION, shared_connection),
+                (PREF_PREBUFFER, prebuffer),
+            )
+            if value is not UNDEFINED
+        }
+        if stored:
+            for key, value in stored.items():
+                if dynamic_stream_settings:
+                    setattr(dynamic_stream_settings, key, value)
+            self._preload_prefs.setdefault(entity_id, {}).update(stored)
             await self._store.async_save(self._preload_prefs)
 
         if orientation is not UNDEFINED:
@@ -129,6 +157,13 @@ class CameraPreferences:
                 )
             if dynamic_stream_settings:
                 dynamic_stream_settings.orientation = orientation
+        async_dispatcher_send(
+            self._hass,
+            SIGNAL_PREFS_UPDATED,
+            entity_id,
+            set(stored)
+            | ({PREF_ORIENTATION} if orientation is not UNDEFINED else set()),
+        )
         return asdict(await self.get_dynamic_stream_settings(entity_id))
 
     async def get_dynamic_stream_settings(
@@ -141,11 +176,11 @@ class CameraPreferences:
         # Get orientation setting from entity registry
         reg_entry = er.async_get(self._hass).async_get(entity_id)
         er_prefs: Mapping = reg_entry.options.get(DOMAIN, {}) if reg_entry else {}
+        stored = self._preload_prefs.get(entity_id, {})
         settings = DynamicStreamSettings(
-            preload_stream=cast(
-                bool,
-                self._preload_prefs.get(entity_id, {}).get(PREF_PRELOAD_STREAM, False),
-            ),
+            preload_stream=cast(bool, stored.get(PREF_PRELOAD_STREAM, False)),
+            shared_connection=cast(bool, stored.get(PREF_SHARED_CONNECTION, True)),
+            prebuffer=stored.get(PREF_PREBUFFER, 0),
             # Stored in the entity registry, where it is loaded as a plain int
             orientation=Orientation(
                 er_prefs.get(PREF_ORIENTATION, Orientation.NO_TRANSFORM)

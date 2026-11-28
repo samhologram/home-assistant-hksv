@@ -1,6 +1,7 @@
 """Go2rtc tests."""
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
+from homeassistant.helpers.device_registry import DeviceInfo
 
 
 class MockCamera(Camera):
@@ -31,3 +32,16 @@ class MockCamera(Camera):
     def use_stream_for_stills(self) -> bool:
         """Always use the RTSP stream to generate snapshots."""
         return True
+
+
+class MockCameraWithDevice(MockCamera):
+    """Mock camera that belongs to a device."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, unique_id: str | None, name: str = "Test") -> None:
+        """Initialize the mock entity."""
+        super().__init__(unique_id, name)
+        self._attr_device_info = DeviceInfo(
+            identifiers={("test", unique_id)}, name="Front door"
+        )

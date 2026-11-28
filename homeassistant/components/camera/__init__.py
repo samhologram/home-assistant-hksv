@@ -46,14 +46,18 @@ from .const import (
     DATA_COMPONENT,
     DEFAULT_CONTENT_TYPE,
     DOMAIN,
+    MAX_PREBUFFER,
     MIN_STREAM_INTERVAL,
     PREF_ORIENTATION,
+    PREF_PREBUFFER,
     PREF_PRELOAD_STREAM,
+    PREF_SHARED_CONNECTION,
     SERVICE_DISABLE_MOTION,
     SERVICE_ENABLE_MOTION,
     SERVICE_PLAY_STREAM,
     SERVICE_RECORD,
     SERVICE_SNAPSHOT,
+    SIGNAL_PREFS_UPDATED,
     CameraEntityFeature,
     CameraEntityStateAttribute,
     CameraService,
@@ -79,6 +83,7 @@ from .prefs import (
     DynamicStreamSettings,
     get_dynamic_camera_stream_settings,
 )
+from .prefs_update import async_set_prebuffers, async_update_camera_prefs
 from .services import async_setup_services
 from .webrtc import (
     CameraWebRTCProvider,
@@ -88,7 +93,6 @@ from .webrtc import (
     WebRTCError,
     WebRTCMessage,
     WebRTCSendMessage,
-    async_call_webrtc_provider,
     async_register_webrtc_provider,
     async_register_ws,
 )
@@ -116,6 +120,7 @@ __all__ = [
     "DEFAULT_CONTENT_TYPE",
     "DOMAIN",
     "ENTITY_ID_FORMAT",
+    "MAX_PREBUFFER",
     "PLATFORM_SCHEMA",
     "PLATFORM_SCHEMA_BASE",
     "SERVICE_DISABLE_MOTION",
@@ -125,6 +130,7 @@ __all__ = [
     "SERVICE_SNAPSHOT",
     "SERVICE_TURN_OFF",
     "SERVICE_TURN_ON",
+    "SIGNAL_PREFS_UPDATED",
     "TOKEN_CHANGE_INTERVAL",
     "Camera",
     "CameraCapabilities",
@@ -154,6 +160,8 @@ __all__ = [
     "async_get_stream_source",
     "async_register_webrtc_provider",
     "async_request_stream",
+    "async_set_prebuffers",
+    "async_update_camera_prefs",
     "get_camera_from_entity_id",
     "get_dynamic_camera_stream_settings",
 ]
@@ -275,12 +283,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         """Load stream prefs and start stream if preload_stream is True."""
         for camera in list(component.entities):
             stream_prefs = await prefs.get_dynamic_stream_settings(camera.entity_id)
-            if not stream_prefs.preload_stream:
+            if not stream_prefs.keep_alive:
                 continue
             stream = await camera.async_create_stream()
             if not stream:
                 continue
-            stream.add_provider("hls")
+            if stream_prefs.preload_stream:
+                stream.add_provider("hls")
             await stream.start()
 
     hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, preload_stream)
@@ -490,12 +499,21 @@ async def websocket_get_prefs(
     connection.send_result(msg["id"], asdict(stream_prefs))
 
 
+def _prebuffer_seconds(value: Any) -> int:
+    """Validate a prebuffer in whole seconds."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise probatio.Invalid("expected a whole number of seconds")
+    return int(probatio.Range(min=0, max=MAX_PREBUFFER)(value))
+
+
 @websocket_api.websocket_command(
     {
         probatio.Required("type"): "camera/update_prefs",
         probatio.Required("entity_id"): cv.entity_id,
         probatio.Optional(PREF_PRELOAD_STREAM): bool,
         probatio.Optional(PREF_ORIENTATION): probatio.Coerce(Orientation),
+        probatio.Optional(PREF_SHARED_CONNECTION): bool,
+        probatio.Optional(PREF_PREBUFFER): _prebuffer_seconds,
     }
 )
 @websocket_api.require_admin
@@ -509,19 +527,9 @@ async def websocket_update_prefs(
     changes.pop("type")
     entity_id = changes.pop("entity_id")
     try:
-        entity_prefs = await hass.data[DATA_CAMERA_PREFS].async_update(
-            entity_id, **changes
-        )
+        entity_prefs = await async_update_camera_prefs(hass, entity_id, **changes)
     except HomeAssistantError as ex:
         _LOGGER.error("Error setting camera preferences: %s", ex)
         connection.send_error(msg["id"], "update_failed", str(ex))
     else:
-        if (camera := hass.data[DATA_COMPONENT].get_entity(entity_id)) and (
-            provider := camera.webrtc_provider
-        ):
-            await async_call_webrtc_provider(
-                provider.async_on_camera_prefs_update(camera),
-                "notifying WebRTC provider of preferences update for",
-                entity_id,
-            )
         connection.send_result(msg["id"], entity_prefs)

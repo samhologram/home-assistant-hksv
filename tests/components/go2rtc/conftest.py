@@ -27,7 +27,7 @@ from pytest_homeassistant.common import (
 from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN
 from homeassistant.components.go2rtc.const import DOMAIN, RECOMMENDED_VERSION
 from homeassistant.components.go2rtc.server import Server
-from homeassistant.config_entries import ConfigEntry, ConfigFlow
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState, ConfigFlow
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
@@ -210,6 +210,15 @@ async def init_integration(
 ) -> None:
     """Initialize the go2rtc integration."""
     assert await async_setup_component(hass, DOMAIN, {DOMAIN: {}})
+
+
+@pytest.fixture
+async def go2rtc_entry(hass: HomeAssistant, init_integration: None) -> MockConfigEntry:
+    """Return the go2rtc config entry once it is loaded."""
+    await hass.async_block_till_done(wait_background_tasks=True)
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    assert entry.state is ConfigEntryState.LOADED
+    return entry
 
 
 TEST_DOMAIN = "test"

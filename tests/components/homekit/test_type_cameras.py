@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 from uuid import UUID
@@ -12,7 +13,7 @@ from pytest_homeassistant.common import async_fire_time_changed
 
 from homeassistant.components import camera, ffmpeg
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
-from homeassistant.components.camera import TurboJPEGSingleton
+from homeassistant.components.camera import DATA_CAMERA_PREFS, TurboJPEGSingleton
 from homeassistant.components.event import EventDeviceClass
 from homeassistant.components.homekit.accessories import HomeBridge, HomeDriver
 from homeassistant.components.homekit.const import (
@@ -33,11 +34,15 @@ from homeassistant.components.homekit.const import (
     VIDEO_CODEC_H264_OMX,
     VIDEO_CODEC_H264_V4L2M2M,
 )
+from homeassistant.components.homekit.hksv_camera import (
+    SECURE_VIDEO_MOTION_EVENT_RESET_SECONDS,
+)
 from homeassistant.components.homekit.type_cameras import (
     MOTION_EVENT_RESET_SECONDS,
     Camera,
 )
 from homeassistant.components.homekit.type_switches import Switch
+from homeassistant.components.stream import Orientation
 from homeassistant.const import (
     ATTR_DEVICE_CLASS,
     STATE_OFF,
@@ -47,6 +52,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
@@ -84,7 +90,7 @@ def mock_audio_proxy():
     mock_proxy.async_stop = AsyncMock()
 
     with patch(
-        "homeassistant.components.homekit.type_cameras.AudioProxy",
+        "homeassistant.components.homekit.hksv_camera.AudioProxy",
         return_value=mock_proxy,
     ):
         yield mock_proxy
@@ -136,11 +142,11 @@ async def _async_stop_stream(
 def _mock_reader():
     """Mock ffmpeg reader."""
 
-    async def _readline(*args, **kwargs):
-        await asyncio.sleep(0.1)
+    async def _read(*args, **kwargs):
+        return b""
 
     async def _get_reader(*args, **kwargs):
-        return AsyncMock(readline=_readline)
+        return AsyncMock(read=_read)
 
     return _get_reader
 
@@ -150,6 +156,7 @@ def _get_exits_after_startup_mock_ffmpeg():
     ffmpeg = MagicMock()
     type(ffmpeg.process).pid = PropertyMock(return_value=PID_THAT_WILL_NEVER_BE_ALIVE)
     ffmpeg.open = AsyncMock(return_value=True)
+    ffmpeg.process.stdin.drain = AsyncMock()
     ffmpeg.close = AsyncMock(return_value=True)
     ffmpeg.kill = AsyncMock(return_value=True)
     ffmpeg.get_reader = _mock_reader()
@@ -159,7 +166,9 @@ def _get_exits_after_startup_mock_ffmpeg():
 def _get_working_mock_ffmpeg():
     """Return a working ffmpeg."""
     ffmpeg = MagicMock()
+    ffmpeg.process.wait = AsyncMock()
     ffmpeg.open = AsyncMock(return_value=True)
+    ffmpeg.process.stdin.drain = AsyncMock()
     ffmpeg.close = AsyncMock(return_value=True)
     ffmpeg.kill = AsyncMock(return_value=True)
     ffmpeg.get_reader = _mock_reader()
@@ -177,7 +186,9 @@ def _get_failing_mock_ffmpeg():
     return ffmpeg
 
 
-async def test_camera_stream_source_configured(hass: HomeAssistant, run_driver) -> None:
+async def test_camera_stream_source_configured(
+    hass: HomeAssistant, run_driver: HomeDriver
+) -> None:
     """Test a camera that can stream with a configured source."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
     await async_setup_component(
@@ -224,7 +235,7 @@ async def test_camera_stream_source_configured(hass: HomeAssistant, run_driver) 
             return_value=None,
         ),
         patch(
-            "homeassistant.components.homekit.type_cameras.HAFFmpeg",
+            "homeassistant.components.homekit.hksv_camera.HAFFmpeg",
             return_value=working_ffmpeg,
         ),
     ):
@@ -266,7 +277,7 @@ async def test_camera_stream_source_configured(hass: HomeAssistant, run_driver) 
             return_value="rtsp://example.local",
         ),
         patch(
-            "homeassistant.components.homekit.type_cameras.HAFFmpeg",
+            "homeassistant.components.homekit.hksv_camera.HAFFmpeg",
             return_value=working_ffmpeg,
         ),
     ):
@@ -301,7 +312,7 @@ async def test_camera_stream_source_configured(hass: HomeAssistant, run_driver) 
 
 
 async def test_camera_stream_source_configured_with_failing_ffmpeg(
-    hass: HomeAssistant, run_driver
+    hass: HomeAssistant, run_driver: HomeDriver
 ) -> None:
     """Test a camera that can stream with a configured source with ffmpeg failing."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
@@ -347,7 +358,7 @@ async def test_camera_stream_source_configured_with_failing_ffmpeg(
             return_value="rtsp://example.local",
         ),
         patch(
-            "homeassistant.components.homekit.type_cameras.HAFFmpeg",
+            "homeassistant.components.homekit.hksv_camera.HAFFmpeg",
             return_value=_get_failing_mock_ffmpeg(),
         ),
     ):
@@ -358,7 +369,7 @@ async def test_camera_stream_source_configured_with_failing_ffmpeg(
 
 
 async def test_camera_stream_source_audio_proxy_fails(
-    hass: HomeAssistant, run_driver, mock_audio_proxy: MagicMock
+    hass: HomeAssistant, run_driver: HomeDriver, mock_audio_proxy: MagicMock
 ) -> None:
     """Test streaming continues without audio when audio proxy fails to start."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
@@ -393,7 +404,7 @@ async def test_camera_stream_source_audio_proxy_fails(
             return_value=None,
         ),
         patch(
-            "homeassistant.components.homekit.type_cameras.HAFFmpeg",
+            "homeassistant.components.homekit.hksv_camera.HAFFmpeg",
             return_value=working_ffmpeg,
         ),
     ):
@@ -403,7 +414,9 @@ async def test_camera_stream_source_audio_proxy_fails(
     mock_audio_proxy.async_stop.assert_called()
 
 
-async def test_camera_stream_source_found(hass: HomeAssistant, run_driver) -> None:
+async def test_camera_stream_source_found(
+    hass: HomeAssistant, run_driver: HomeDriver
+) -> None:
     """Test a camera that can stream and we get the source from the entity."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
     await async_setup_component(
@@ -438,7 +451,7 @@ async def test_camera_stream_source_found(hass: HomeAssistant, run_driver) -> No
             return_value="rtsp://example.local",
         ),
         patch(
-            "homeassistant.components.homekit.type_cameras.HAFFmpeg",
+            "homeassistant.components.homekit.hksv_camera.HAFFmpeg",
             return_value=working_ffmpeg,
         ),
     ):
@@ -475,7 +488,7 @@ async def test_camera_stream_source_found(hass: HomeAssistant, run_driver) -> No
             return_value="rtsp://example2.local",
         ),
         patch(
-            "homeassistant.components.homekit.type_cameras.HAFFmpeg",
+            "homeassistant.components.homekit.hksv_camera.HAFFmpeg",
             return_value=working_ffmpeg,
         ),
     ):
@@ -492,7 +505,9 @@ async def test_camera_stream_source_found(hass: HomeAssistant, run_driver) -> No
     )
 
 
-async def test_camera_stream_source_fails(hass: HomeAssistant, run_driver) -> None:
+async def test_camera_stream_source_fails(
+    hass: HomeAssistant, run_driver: HomeDriver
+) -> None:
     """Test a camera that can stream and we cannot get the source from the entity."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
     await async_setup_component(
@@ -525,7 +540,7 @@ async def test_camera_stream_source_fails(hass: HomeAssistant, run_driver) -> No
             side_effect=OSError,
         ),
         patch(
-            "homeassistant.components.homekit.type_cameras.HAFFmpeg",
+            "homeassistant.components.homekit.hksv_camera.HAFFmpeg",
             return_value=_get_working_mock_ffmpeg(),
         ),
     ):
@@ -533,7 +548,9 @@ async def test_camera_stream_source_fails(hass: HomeAssistant, run_driver) -> No
         await _async_stop_all_streams(hass, acc)
 
 
-async def test_camera_with_no_stream(hass: HomeAssistant, run_driver) -> None:
+async def test_camera_with_no_stream(
+    hass: HomeAssistant, run_driver: HomeDriver
+) -> None:
     """Test a camera that cannot stream."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
     await async_setup_component(hass, camera.DOMAIN, {camera.DOMAIN: {}})
@@ -566,7 +583,7 @@ async def test_camera_with_no_stream(hass: HomeAssistant, run_driver) -> None:
 
 
 async def test_camera_stream_source_configured_and_copy_codec(
-    hass: HomeAssistant, run_driver
+    hass: HomeAssistant, run_driver: HomeDriver
 ) -> None:
     """Test a camera that can stream with a configured source."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
@@ -611,7 +628,7 @@ async def test_camera_stream_source_configured_and_copy_codec(
             return_value=None,
         ),
         patch(
-            "homeassistant.components.homekit.type_cameras.HAFFmpeg",
+            "homeassistant.components.homekit.hksv_camera.HAFFmpeg",
             return_value=working_ffmpeg,
         ),
     ):
@@ -645,7 +662,7 @@ async def test_camera_stream_source_configured_and_copy_codec(
 
 
 async def test_camera_stream_source_configured_and_override_profile_names(
-    hass: HomeAssistant, run_driver
+    hass: HomeAssistant, run_driver: HomeDriver
 ) -> None:
     """Test camera streaming with configured source and profile overrides."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
@@ -691,7 +708,7 @@ async def test_camera_stream_source_configured_and_override_profile_names(
             return_value=None,
         ),
         patch(
-            "homeassistant.components.homekit.type_cameras.HAFFmpeg",
+            "homeassistant.components.homekit.hksv_camera.HAFFmpeg",
             return_value=working_ffmpeg,
         ),
     ):
@@ -726,7 +743,7 @@ async def test_camera_stream_source_configured_and_override_profile_names(
 
 
 async def test_camera_streaming_fails_after_starting_ffmpeg(
-    hass: HomeAssistant, run_driver
+    hass: HomeAssistant, run_driver: HomeDriver
 ) -> None:
     """Test a camera that can stream with a configured source."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
@@ -771,7 +788,7 @@ async def test_camera_streaming_fails_after_starting_ffmpeg(
             return_value=None,
         ),
         patch(
-            "homeassistant.components.homekit.type_cameras.HAFFmpeg",
+            "homeassistant.components.homekit.hksv_camera.HAFFmpeg",
             return_value=ffmpeg_with_invalid_pid,
         ),
     ):
@@ -808,7 +825,7 @@ async def test_camera_streaming_fails_after_starting_ffmpeg(
 
 
 async def test_camera_with_linked_motion_sensor(
-    hass: HomeAssistant, run_driver
+    hass: HomeAssistant, run_driver: HomeDriver
 ) -> None:
     """Test a camera with a linked motion sensor can update."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
@@ -901,7 +918,9 @@ async def test_camera_with_linked_motion_sensor(
     assert char.value is True
 
 
-async def test_camera_with_linked_motion_event(hass: HomeAssistant, run_driver) -> None:
+async def test_camera_with_linked_motion_event(
+    hass: HomeAssistant, run_driver: HomeDriver
+) -> None:
     """Test a camera with a linked motion event entity can update."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
     await async_setup_component(
@@ -1054,6 +1073,7 @@ async def test_camera_with_linked_motion_event(hass: HomeAssistant, run_driver) 
     )
     await hass.async_block_till_done()
     assert broker.mock_calls
+    acc.async_stop()
 
 
 async def test_camera_linked_motion_event_resets_after_last_event(
@@ -1115,7 +1135,7 @@ async def test_camera_linked_motion_event_resets_after_last_event(
 
 
 async def test_camera_with_a_missing_linked_motion_sensor(
-    hass: HomeAssistant, run_driver
+    hass: HomeAssistant, run_driver: HomeDriver
 ) -> None:
     """Test a camera with a configured linked motion sensor that is missing."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
@@ -1147,7 +1167,7 @@ async def test_camera_with_a_missing_linked_motion_sensor(
 
 
 async def test_camera_with_linked_doorbell_sensor(
-    hass: HomeAssistant, run_driver
+    hass: HomeAssistant, run_driver: HomeDriver
 ) -> None:
     """Test a camera with a linked doorbell sensor can update."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
@@ -1263,7 +1283,7 @@ async def test_camera_with_linked_doorbell_sensor(
 
 
 async def test_camera_with_linked_doorbell_event(
-    hass: HomeAssistant, run_driver
+    hass: HomeAssistant, run_driver: HomeDriver
 ) -> None:
     """Test a camera with a linked doorbell event can update."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
@@ -1409,7 +1429,7 @@ async def test_camera_with_linked_doorbell_event(
 
 
 async def test_camera_with_a_missing_linked_doorbell_sensor(
-    hass: HomeAssistant, run_driver
+    hass: HomeAssistant, run_driver: HomeDriver
 ) -> None:
     """Test a camera with a configured linked doorbell sensor that is missing."""
     await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
@@ -1439,3 +1459,387 @@ async def test_camera_with_a_missing_linked_doorbell_sensor(
 
     assert not acc.get_service(SERV_DOORBELL)
     assert not acc.get_service(SERV_STATELESS_PROGRAMMABLE_SWITCH)
+
+
+async def test_explicit_camera_source_rejected_for_shared_ingest(
+    hass: HomeAssistant, run_driver: HomeDriver
+) -> None:
+    """Explicit source cannot bypass the shared-camera ingestion path."""
+    await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
+    hass.states.async_set("camera.test", "idle")
+    acc = Camera(
+        hass, run_driver, "Camera", "camera.test", 2, {CONF_STREAM_SOURCE: "/dev/null"}
+    )
+    with pytest.raises(ValueError, match="Explicit stream_source"):
+        await acc._async_get_hksv_source()
+
+
+async def test_non_hksv_still_camera_snapshot(
+    hass: HomeAssistant, run_driver: HomeDriver
+) -> None:
+    """A still-only camera does not need a shared stream for snapshots."""
+    await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
+    hass.states.async_set("camera.still", "idle")
+    accessory = Camera(hass, run_driver, "Camera", "camera.still", 2, {})
+    with patch(
+        "homeassistant.components.homekit.type_cameras.camera.async_get_image",
+        new_callable=AsyncMock,
+    ) as get_image:
+        get_image.return_value.content = b"jpeg"
+        assert (
+            await accessory.async_get_snapshot(
+                {"image-width": 640, "image-height": 360}
+            )
+            == b"jpeg"
+        )
+    get_image.assert_awaited_once_with(hass, "camera.still", width=640, height=360)
+
+
+async def test_secure_video_initial_motion_reaches_controller(
+    hass: HomeAssistant, run_driver: HomeDriver
+) -> None:
+    """An already active motion sensor initializes the recording controller."""
+    await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
+    hass.states.async_set("camera.test", "idle")
+    hass.states.async_set("binary_sensor.motion", STATE_ON)
+    with patch(
+        "homeassistant.components.homekit.hksv_controller.HKSVController.motion",
+        autospec=True,
+    ) as motion:
+        acc = Camera(
+            hass,
+            run_driver,
+            "Camera",
+            "camera.test",
+            2,
+            {CONF_LINKED_MOTION_SENSOR: "binary_sensor.motion", "secure_video": True},
+        )
+        motion.assert_called_once_with(acc._hksv, True)
+        await acc.stop()
+
+
+async def test_secure_video_motion_event_resets_before_next_event(
+    hass: HomeAssistant, run_driver: HomeDriver, freezer: FrozenDateTimeFactory
+) -> None:
+    """Each motion event of a secure video camera notifies HomeKit again."""
+    await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
+    hass.states.async_set("camera.test", "idle")
+    hass.states.async_set(
+        "event.motion",
+        "2025-01-01T00:00:00+00:00",
+        {ATTR_DEVICE_CLASS: EventDeviceClass.MOTION},
+    )
+    with (
+        patch(
+            "homeassistant.components.homekit.hksv_controller.HKSVController.motion",
+            autospec=True,
+        ),
+        patch(
+            "homeassistant.components.homekit.hksv_controller.HKSVController.start",
+            autospec=True,
+        ),
+    ):
+        acc = Camera(
+            hass,
+            run_driver,
+            "Camera",
+            "camera.test",
+            2,
+            {CONF_LINKED_MOTION_SENSOR: "event.motion", "secure_video": True},
+        )
+        acc.run()
+        char = acc.get_service(SERV_MOTION_SENSOR).get_characteristic(
+            CHAR_MOTION_DETECTED
+        )
+        # Shorter than the recorder hold, so every event is a new trigger.
+        for _ in range(2):
+            hass.states.async_set(
+                "event.motion",
+                dt_util.utcnow().isoformat(),
+                {ATTR_DEVICE_CLASS: EventDeviceClass.MOTION},
+            )
+            await hass.async_block_till_done()
+            assert char.value is True
+            freezer.tick(SECURE_VIDEO_MOTION_EVENT_RESET_SECONDS)
+            async_fire_time_changed(hass)
+            await hass.async_block_till_done()
+            assert char.value is False
+        await acc.stop()
+
+
+async def test_camera_stop_joins_live_and_controller_cleanup_after_cancellation(
+    hass: HomeAssistant, run_driver: HomeDriver
+) -> None:
+    """A cancelled caller cannot interrupt owned accessory cleanup."""
+    await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
+    hass.states.async_set("camera.test", "idle")
+    acc = Camera(hass, run_driver, "Camera", "camera.test", 2, {})
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stop_stream(_session: dict[str, Any]) -> None:
+        started.set()
+        await release.wait()
+
+    controller = SimpleNamespace(close=AsyncMock())
+    acc._hksv = controller
+    acc.sessions["test"] = {"id": "test"}
+    with patch.object(acc, "stop_stream", side_effect=stop_stream):
+        caller = asyncio.create_task(acc.stop())
+        try:
+            async with asyncio.timeout(1):
+                await started.wait()
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            second_caller = asyncio.create_task(acc.stop())
+            await asyncio.sleep(0)
+            assert not second_caller.done()
+            release.set()
+            await second_caller
+            controller.close.assert_awaited_once()
+        finally:
+            release.set()
+            await asyncio.gather(caller, return_exceptions=True)
+            await acc.stop()
+    acc.sessions.clear()
+
+
+async def test_camera_stop_joins_cancelled_hksv_startup(
+    hass: HomeAssistant, run_driver: HomeDriver
+) -> None:
+    """Accessory shutdown joins the startup lease before closing the controller."""
+    await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
+    hass.states.async_set("camera.test", "idle")
+    acc = Camera(hass, run_driver, "Camera", "camera.test", 2, {})
+    started = asyncio.Event()
+    release = asyncio.Event()
+    lease_closed = asyncio.Event()
+
+    async def start() -> None:
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            await release.wait()
+            lease_closed.set()
+
+    async def close() -> None:
+        assert lease_closed.is_set()
+
+    acc._hksv = SimpleNamespace(start=start, close=close)
+    acc.run()
+    await started.wait()
+    stopping = asyncio.create_task(acc.stop())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert not stopping.done()
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    stopping = asyncio.create_task(acc.stop())
+    release.set()
+    await stopping
+    assert lease_closed.is_set()
+
+
+@pytest.mark.parametrize(
+    ("orientation", "expected_filter"),
+    [
+        (Orientation.MIRROR, "hflip"),
+        (Orientation.ROTATE_180, "hflip,vflip"),
+        (Orientation.FLIP, "vflip"),
+        (Orientation.ROTATE_LEFT_AND_FLIP, "transpose=clock,hflip"),
+        (Orientation.ROTATE_LEFT, "transpose=cclock"),
+        (Orientation.ROTATE_RIGHT_AND_FLIP, "transpose=clock,vflip"),
+        (Orientation.ROTATE_RIGHT, "transpose=clock"),
+    ],
+)
+async def test_secure_video_live_applies_camera_orientation(
+    hass: HomeAssistant,
+    run_driver: HomeDriver,
+    orientation: Orientation,
+    expected_filter: str,
+) -> None:
+    """The live encoder transforms shared video before resizing it."""
+    await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
+    hass.states.async_set("camera.test", "idle")
+    acc = Camera(hass, run_driver, "Camera", "camera.test", 2, {"video_codec": "copy"})
+    observed = SimpleNamespace(
+        video_codec="h264",
+        h264_profile_idc=100,
+        width=1280,
+        height=720,
+        observation_seconds=3,
+    )
+    acc._hksv = SimpleNamespace(
+        preserve_source=True, observe_live_source=AsyncMock(return_value=observed)
+    )
+    selection = {
+        "v_profile_id": b"\x02",
+        "v_level": b"\x02",
+        "width": 1280,
+        "height": 720,
+        "fps": 15,
+        "v_max_bitrate": 1500,
+    }
+    shared = SimpleNamespace(orientation=orientation)
+    with patch(
+        "homeassistant.components.homekit.hksv_camera._HARDWARE_PROBE.select",
+        AsyncMock(return_value=None),
+    ):
+        source, codec, options, _ = await acc._live_video_parameters(selection, shared)
+    assert codec == "libx264"
+    assert "-noautorotate" in source
+    assert f"{expected_filter},scale=" in options
+
+
+async def test_secure_video_live_without_orientation_keeps_copy(
+    hass: HomeAssistant, run_driver: HomeDriver
+) -> None:
+    """Compatible untransformed video retains its copy path."""
+    await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
+    hass.states.async_set("camera.test", "idle")
+    acc = Camera(hass, run_driver, "Camera", "camera.test", 2, {"video_codec": "copy"})
+    observed = SimpleNamespace(
+        video_codec="h264",
+        h264_profile_idc=100,
+        width=1280,
+        height=720,
+        observation_seconds=3,
+    )
+    acc._hksv = SimpleNamespace(
+        preserve_source=True, observe_live_source=AsyncMock(return_value=observed)
+    )
+    selection = {
+        "v_profile_id": b"\x02",
+        "v_level": b"\x02",
+        "width": 1280,
+        "height": 720,
+        "fps": 15,
+        "v_max_bitrate": 1500,
+    }
+    shared = SimpleNamespace(orientation=Orientation.NO_TRANSFORM)
+    source, codec, options, _ = await acc._live_video_parameters(selection, shared)
+    assert codec == "copy"
+    assert "-noautorotate" not in source
+    assert "h264_mp4toannexb" in options
+
+
+async def test_live_orientation_change_during_observation(
+    hass: HomeAssistant, run_driver: HomeDriver
+) -> None:
+    """Recheck orientation after waiting for a source observation."""
+    await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
+    hass.states.async_set("camera.test", "idle")
+    acc = Camera(hass, run_driver, "Camera", "camera.test", 2, {"video_codec": "copy"})
+    shared = SimpleNamespace(orientation=Orientation.NO_TRANSFORM)
+    observed = SimpleNamespace(
+        video_codec="h264",
+        h264_profile_idc=100,
+        width=1280,
+        height=720,
+        observation_seconds=3,
+    )
+
+    async def observe(_shared: object) -> SimpleNamespace:
+        shared.orientation = Orientation.ROTATE_LEFT
+        return observed
+
+    acc._hksv = SimpleNamespace(preserve_source=True, observe_live_source=observe)
+    selection = {
+        "v_profile_id": b"\x02",
+        "v_level": b"\x02",
+        "width": 1280,
+        "height": 720,
+        "fps": 15,
+        "v_max_bitrate": 1500,
+    }
+    with patch(
+        "homeassistant.components.homekit.hksv_camera._HARDWARE_PROBE.select",
+        AsyncMock(return_value=None),
+    ):
+        source, codec, options, _ = await acc._live_video_parameters(selection, shared)
+    assert codec == "libx264"
+    assert "-noautorotate" in source
+    assert "transpose=cclock,scale=" in options
+
+
+async def test_secure_video_reconciles_camera_preference_orientation(
+    hass: HomeAssistant, run_driver: HomeDriver, entity_registry: er.EntityRegistry
+) -> None:
+    """An orientation preference change notifies only its active camera."""
+    await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
+    registry = entity_registry
+    camera_entry = registry.async_get_or_create("camera", "demo", "test")
+    other_entry = registry.async_get_or_create("camera", "demo", "other")
+    hass.states.async_set(camera_entry.entity_id, "idle")
+    prefs = camera.CameraPreferences(hass)
+    await prefs.async_load()
+    settings = await prefs.get_dynamic_stream_settings(camera_entry.entity_id)
+    acc = Camera(hass, run_driver, "Camera", camera_entry.entity_id, 2, {})
+    orientations = []
+    controller = SimpleNamespace(
+        start=AsyncMock(),
+        close=AsyncMock(),
+        source_orientation_changed=MagicMock(
+            side_effect=lambda: orientations.append(settings.orientation)
+        ),
+    )
+    acc._hksv = controller
+    acc.run()
+    await prefs.async_update(camera_entry.entity_id, orientation=Orientation.MIRROR)
+    await hass.async_block_till_done()
+    assert orientations == [Orientation.MIRROR]
+    await prefs.async_update(camera_entry.entity_id, orientation=Orientation.FLIP)
+    await hass.async_block_till_done()
+    assert orientations == [Orientation.MIRROR, Orientation.FLIP]
+    registry.async_update_entity(camera_entry.entity_id, name="Renamed camera")
+    registry.async_update_entity_options(
+        camera_entry.entity_id, "other", {"value": True}
+    )
+    await prefs.async_update(camera_entry.entity_id, orientation=Orientation.FLIP)
+    await prefs.async_update(other_entry.entity_id, orientation=Orientation.MIRROR)
+    await hass.async_block_till_done()
+    assert orientations == [Orientation.MIRROR, Orientation.FLIP]
+    await acc.stop()
+    await prefs.async_update(camera_entry.entity_id, orientation=Orientation.ROTATE_180)
+    await hass.async_block_till_done()
+    assert orientations == [Orientation.MIRROR, Orientation.FLIP]
+
+
+@pytest.mark.parametrize(
+    ("prebuffer", "advertised"), [(0, 4), (2, 4), (4, 4), (12, 12)]
+)
+async def test_secure_video_advertises_camera_prebuffer(
+    hass: HomeAssistant,
+    run_driver: HomeDriver,
+    entity_registry: er.EntityRegistry,
+    prebuffer: int,
+    advertised: int,
+) -> None:
+    """The recording pre-roll follows the camera prefs but is never below 4 s."""
+    await async_setup_component(hass, ffmpeg.DOMAIN, {ffmpeg.DOMAIN: {}})
+    camera_entry = entity_registry.async_get_or_create("camera", "demo", "test")
+    hass.states.async_set(camera_entry.entity_id, "idle")
+    prefs = camera.CameraPreferences(hass)
+    await prefs.async_load()
+    hass.data[DATA_CAMERA_PREFS] = prefs
+    acc = Camera(hass, run_driver, "Camera", camera_entry.entity_id, 2, {})
+    controller = SimpleNamespace(
+        start=AsyncMock(),
+        close=AsyncMock(),
+        async_set_prebuffer=AsyncMock(),
+        source_orientation_changed=MagicMock(),
+    )
+    acc._hksv = controller
+    acc.run()
+
+    await prefs.async_update(camera_entry.entity_id, orientation=Orientation.MIRROR)
+    await hass.async_block_till_done()
+    controller.async_set_prebuffer.assert_not_awaited()
+
+    await prefs.async_update(camera_entry.entity_id, prebuffer=prebuffer)
+    await hass.async_block_till_done()
+    controller.async_set_prebuffer.assert_awaited_once_with(advertised)
+    await acc.stop()
